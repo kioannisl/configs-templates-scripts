@@ -7,7 +7,7 @@ Generates a working `CMakeLists.txt` (and optionally a Visual Studio friendly `C
 - Visual Studio: **2019 16.10 or newer** (2022 or newer recommended) with the "C++ CMake tools for Windows" component. See section 7.
 - Used and tested with: a Dawn (WebGPU) project in Visual Studio 18 Community, `x64-debug` and `x64-asan`. The Vulkan section (8) uses the same mechanisms, but was written without building a Vulkan app.
 
-Contents: 1 Quick start · 2 Options · 3 Dependencies · 4 `target=` table · 5 Generated file · 6 Debug/ASan with libraries · 7 Visual Studio · **8 Vulkan project** · 9 WebGPU (Dawn) project · 10 Interactive mode · 11 Layout · 12 Troubleshooting · 13 Limitations · 14 Changes
+Contents: 1 Quick start · 2 Options · 3 Dependencies · 4 `target=` table · 5 Generated file · 6 Debug/ASan with libraries · 7 Visual Studio · **8 Vulkan project** · 9 WebGPU (Dawn) project · **9b DLL (shared library)** · 10 Interactive mode · 11 Layout · 12 Troubleshooting · 13 Limitations · 14 Changes
 
 ---
 
@@ -68,6 +68,7 @@ python gen_cmake.py [PROJECT] [options]
 | `--sln` | off | With `--presets`: add a preset that generates a Visual Studio `.sln` |
 | `--vs-generator NAME` | `Visual Studio 17 2022` | Generator name used by `--sln` (e.g. `Visual Studio 16 2019`) |
 | `--no-copy-dlls` | (copy on) | Skip the Windows DLL copy step for prebuilt libraries |
+| `--no-export-header` | (header on) | With `--type shared`: don't generate the `<NAME>_EXPORT` macro header (section 9b) |
 | `--win-system-dll NAME.dll` | none | Windows: copy this DLL from `System32` next to the program after the build (repeatable). Dawn needs `d3dcompiler_47.dll` this way |
 | `--stdout` | off | Print the result instead of writing files |
 | `--force` | off | Overwrite existing files without asking |
@@ -211,7 +212,8 @@ Generates `find_package(NAME REQUIRED)`. `NAME` must be the **package name** CMa
 7. Your dependencies, in the order you gave them
 8. Sources: `file(GLOB_RECURSE ... CONFIGURE_DEPENDS)` over `src/`, or your explicit list
 9. The target, with `include/` and `src/` as include directories **if they exist when you run the script**
-10. `target_link_libraries` (`PRIVATE` for executables, `PUBLIC` for libraries)
+10. `target_link_libraries`: `PRIVATE` for executables and **shared libraries (DLLs)**, `PUBLIC` for static libraries
+    - shared libraries also get `CMAKE_POSITION_INDEPENDENT_CODE`, hidden symbol visibility and a generated `<name>_export.h` with the `<NAME>_EXPORT` macro (section 9b)
 11. Optional: threads, DLL copy steps, tests, install rules
 12. Warnings and MSVC settings
 
@@ -511,6 +513,61 @@ Things to expect:
 
 ---
 
+## 9b. Making a DLL (shared library), for example a WebGPU DLL
+
+Same as section 9, but with `--type shared`. Example for a DLL called `IGPU`:
+
+```
+python gen_cmake.py IGPU --type shared --std 20 --cmake-min 3.22 --tests --presets --win-system-dll d3dcompiler_47.dll -d "WebGPU=git+https://github.com/google/dawn.git#v20261026.205545,target=webgpu_dawn,submodules=none,set=DAWN_FETCH_DEPENDENCIES=ON+DAWN_BUILD_MONOLITHIC_LIBRARY=STATIC+DAWN_BUILD_SAMPLES=OFF+DAWN_BUILD_TESTS=OFF+TINT_BUILD_CMD_TOOLS=OFF+TINT_BUILD_TESTS=OFF+TINT_BUILD_DOCS=OFF+DAWN_USE_GLFW=OFF" --force
+```
+
+**Copy the whole `-d` part.** The options after the URL are not optional for Dawn:
+- without `submodules=none` the configure fails with `Failed to update submodules`
+- without `target=webgpu_dawn` CMake links a target that doesn't exist (the dependency *name* is not the target name)
+- without the `set=` options Dawn also builds its samples and tests, and fetches its dependencies incorrectly
+- without `--cmake-min 3.22` Dawn refuses to configure
+
+What `--type shared` adds to the generated CMakeLists:
+
+| Addition | Why |
+|---|---|
+| `CMAKE_POSITION_INDEPENDENT_CODE ON` before the dependencies | static libraries that end up inside a shared library need it on Linux/macOS (harmless on Windows) |
+| `generate_export_header(IGPU)` and hidden symbol visibility | A Windows DLL exports **nothing** by default, so no `.lib` import library is created and nobody can link to it. The generated header `igpu_export.h` defines the macro `IGPU_EXPORT` |
+| dependencies linked `PRIVATE` | Dawn is compiled **into** your DLL. Users of the DLL must not link it again. Change to `PUBLIC` only if your public headers expose Dawn types |
+| DLL copy step (`--win-system-dll`) | `d3dcompiler_47.dll` is copied next to your DLL after the build |
+
+Use the export macro on everything that should be callable from outside. A C interface is the most portable (works with any compiler and language):
+
+```cpp
+// include/igpu.h
+#pragma once
+#include "igpu_export.h"   // generated into the build folder, found automatically
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+IGPU_EXPORT int         igpu_init(void);          // 0 = ok
+IGPU_EXPORT const char* igpu_adapter_name(void);
+IGPU_EXPORT void        igpu_shutdown(void);
+
+#ifdef __cplusplus
+}
+#endif
+```
+
+Implement these in `src/igpu.cpp` (include `igpu.h` there, and keep Dawn headers out of `igpu.h`, so users of the DLL don't need Dawn).
+
+Using the DLL from another program: it needs `igpu.h`, `igpu_export.h`, `IGPU.lib` (import library) and `IGPU.dll` next to its `.exe`. If device creation fails with a `d3dcompiler_47.dll` error, copy that DLL next to the **host `.exe`** as well; Dawn may look there.
+
+Notes:
+- Build the host program and the DLL with the same toolchain and architecture. Mixing an ASan DLL with a non-ASan program is a common source of trouble, so start with `x64-debug` for both.
+- Pass only C types (or your own plain structs) across the DLL boundary. Passing `std::string` or `std::vector` between separately built modules breaks if the compilers or runtimes differ.
+- Don't let C++ exceptions escape from the DLL's exported functions.
+- Dawn is compiled with your project's C++ standard (the `--std` value applies globally). If you pick `--std 23` and see compile errors inside Dawn files, try `--std 20`.
+
+---
+
 ## 10. Interactive mode
 
 Run with no arguments:
@@ -567,7 +624,9 @@ MyApp/
 | `find_package` can't find a system package | Install its development package, or pass `-DCMAKE_PREFIX_PATH=/path/to/install` |
 | `Could NOT find Vulkan` | See section 8.7 |
 | FetchContent fails | No internet, no `git`, or a wrong URL or tag |
-| `Failed to update submodules` | Add `submodules=none` to that git dependency |
+| `Failed to update submodules` (Dawn) | Add `submodules=none` to that git dependency. For Dawn use the complete `-d` line from section 9 or 9b. Delete the build folder (`out/build/<preset>`) afterwards, otherwise the half-cloned folder stays broken |
+| Link error about a target like `WebGPU` not found | The dependency **name** isn't the CMake target. Add `target=webgpu_dawn` (or the right target, section 4) |
+| A DLL builds but has no `.lib` and exports nothing | Use `--type shared` (the export header is generated) and mark functions with `<NAME>_EXPORT` (section 9b) |
 | `C1128: number of sections exceeded object file format limit` | `/bigobj` is added automatically by the current version. Re-generate, or add `add_compile_options(/bigobj)` for MSVC |
 | `DynamicLib.Open: d3dcompiler_47.dll` (Dawn) | Use `--win-system-dll d3dcompiler_47.dll`, or copy the DLL next to the `.exe` |
 | `LNK1104 ... clang_rt.asan_dynamic_runtime_thunk-x86_64.lib` | Install the "C++ AddressSanitizer" component in the Visual Studio Installer, for the MSVC version you use. Build from inside Visual Studio or an x64 Native Tools prompt |
@@ -601,6 +660,7 @@ MyApp/
 ## 14. Changes
 
 ### v2.2 (final)
+- `--type shared`: position independent code, generated export header (`--no-export-header` to skip), dependencies linked `PRIVATE`
 - `url+ARCHIVE#SHA256` dependencies, bare `.git` and archive links recognised
 - Options: `set=`, `submodules=`, `lib=`, `include=`, `hash=`
 - `--win-system-dll NAME.dll`
