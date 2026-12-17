@@ -401,6 +401,10 @@ def generate(a, deps, out_dir):
     if a.tests:
         add(f'option({pre}_BUILD_TESTS "Build tests" ON)')
     add("")
+    if a.type == "shared":
+        add("# ---- Shared library: code from fetched static libraries must be position independent ----")
+        add("set(CMAKE_POSITION_INDEPENDENT_CODE ON)")
+        add("")
     add("# ---- MSVC: large template-heavy libraries (e.g. Dawn) exceed the default object-file limit ----")
     add("if(MSVC)")
     add("  add_compile_options(/bigobj)")
@@ -552,6 +556,17 @@ def generate(a, deps, out_dir):
         add("endif()")
         add("")
 
+    if a.type == "shared" and a.export_header:
+        exp = f"{target.lower()}_export.h"
+        add(f"# ---- DLL/shared library exports: use {target.upper()}_EXPORT on everything that is public ----")
+        add(f"#      #include \"{exp}\"   then   {target.upper()}_EXPORT void my_function();")
+        add("#      (without it a Windows DLL exports nothing and no .lib import library is created)")
+        add("include(GenerateExportHeader)")
+        add(f"set_target_properties({target} PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)")
+        add(f"generate_export_header({target})")
+        add(f"target_include_directories({target} PUBLIC $<BUILD_INTERFACE:${{CMAKE_CURRENT_BINARY_DIR}}>)")
+        add("")
+
     vis = "PRIVATE" if a.type == "exe" else "PUBLIC"
     inc_dirs = [d for d in ("include", "src") if (out_dir / d).is_dir()]
     if inc_dirs:
@@ -564,7 +579,10 @@ def generate(a, deps, out_dir):
         add("")
 
     if deps:
-        add(f"target_link_libraries({target} {vis}")
+        link_vis = "PUBLIC" if a.type == "static" else "PRIVATE"  # a DLL keeps its dependencies inside
+        if a.type == "shared":
+            add("# PRIVATE: dependencies stay inside the DLL. Use PUBLIC only if your public headers expose their types.")
+        add(f"target_link_libraries({target} {link_vis}")
         for d in deps:
             for t in d.targets:
                 add(f"  {t}")
@@ -797,6 +815,8 @@ def main():
                     help='generator name for --sln (default: "Visual Studio 17 2022")')
     ap.add_argument("--no-copy-dlls", dest="copy_dlls", action="store_false",
                     help="don't add the Windows post-build DLL copy step")
+    ap.add_argument("--no-export-header", dest="export_header", action="store_false",
+                    help="--type shared: don't generate the <NAME>_EXPORT macro header (generate_export_header)")
     ap.add_argument("--win-system-dll", action="append", default=[], metavar="NAME.dll",
                     help="Windows: copy this DLL from System32 next to the binary after the build "
                          "(repeatable), e.g. d3dcompiler_47.dll for Dawn")
